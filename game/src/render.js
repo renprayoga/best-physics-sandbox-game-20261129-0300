@@ -1,402 +1,435 @@
-// TUMBLEYARD renderer — one canvas, layered drawing. The sky, hills and
-// ground are painted once to an offscreen canvas and reused; only the
-// parts, particles and floating text move every frame. A rod under strain
-// glows red before it snaps.
+// TUMBLEYARD renderer — one canvas, painted in layers.
+//
+// The sky, sun, clouds, hills and ground never change, so they are
+// painted once onto an offscreen canvas and blitted every frame. On
+// top of that go the links, the parts, the pins, the debris, the
+// floating texts, the drag ghost and, for the title and pause views,
+// a screen of text. Colours come from config.js; nothing here owns
+// game state, it only reads what the world hands it.
+
 import { WORLD, COLORS } from './config.js';
+
+const FONT = 'system-ui, -apple-system, "Segoe UI", sans-serif';
+
+// Fixed clouds, so the backdrop is identical on every run.
+const CLOUDS = [
+  { x: 190, y: 118, w: 150, h: 30 },
+  { x: 520, y: 72, w: 190, h: 34 },
+  { x: 890, y: 158, w: 130, h: 26 },
+  { x: 210, y: 240, w: 110, h: 24 },
+];
 
 export function createRenderer(canvas) {
   const ctx = canvas.getContext('2d');
-  let bg = null;
-  let bgW = 0;
-  let bgH = 0;
+  let width = WORLD.width;
+  let height = WORLD.height;
+  let backdrop = null;
 
   function resize(w, h) {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = Math.round(w * dpr);
-    canvas.height = Math.round(h * dpr);
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    bg = null;
-    bgW = w;
-    bgH = h;
+    width = w;
+    height = h;
+    canvas.width = w;
+    canvas.height = h;
+    backdrop = null;
   }
 
-  // The static scenery: sky gradient, sun, clouds, two hill ridges, ground.
-  function paintScenery(w, h) {
-    const c = document.createElement('canvas');
-    c.width = Math.round(w);
-    c.height = Math.round(h);
-    const g = c.getContext('2d');
-    const sky = g.createLinearGradient(0, 0, 0, h);
+  // ---- the static backdrop, cached offscreen ----
+
+  function paintBackdrop() {
+    backdrop = document.createElement('canvas');
+    backdrop.width = width;
+    backdrop.height = height;
+    const b = backdrop.getContext('2d');
+    const sky = b.createLinearGradient(0, 0, 0, height);
     sky.addColorStop(0, COLORS.skyTop);
-    sky.addColorStop(0.65, COLORS.skyBottom);
-    sky.addColorStop(1, '#fff8e1');
-    g.fillStyle = sky;
-    g.fillRect(0, 0, w, h);
-    // Sun + soft clouds.
-    g.fillStyle = '#fff59d';
-    g.beginPath();
-    g.arc(w - 150, 110, 46, 0, Math.PI * 2);
-    g.fill();
-    g.fillStyle = 'rgba(255,255,255,0.85)';
-    for (const [cx, cy, s] of [[220, 120, 1], [520, 80, 0.7], [880, 160, 0.85], [150, 240, 0.6]]) {
-      g.beginPath();
-      g.ellipse(cx, cy, 70 * s, 22 * s, 0, 0, Math.PI * 2);
-      g.ellipse(cx + 40 * s, cy + 8, 46 * s, 16 * s, 0, 0, Math.PI * 2);
-      g.fill();
+    sky.addColorStop(1, COLORS.skyBottom);
+    b.fillStyle = sky;
+    b.fillRect(0, 0, width, height);
+
+    // Sun, top right, with a soft halo.
+    b.fillStyle = 'rgba(255, 235, 59, 0.35)';
+    b.beginPath();
+    b.arc(1130, 92, 78, 0, Math.PI * 2);
+    b.fill();
+    b.fillStyle = '#ffeb3b';
+    b.beginPath();
+    b.arc(1130, 92, 55, 0, Math.PI * 2);
+    b.fill();
+
+    // Clouds: flat white ellipses, slightly transparent.
+    b.fillStyle = 'rgba(255, 255, 255, 0.9)';
+    for (const c of CLOUDS) {
+      b.beginPath();
+      b.ellipse(c.x, c.y, c.w / 2, c.h / 2, 0, 0, Math.PI * 2);
+      b.fill();
+      b.beginPath();
+      b.ellipse(c.x + 34, c.y - 12, c.w / 3, c.h / 2, 0, 0, Math.PI * 2);
+      b.fill();
     }
-    // Hills, far then near.
-    g.fillStyle = COLORS.hillFar;
-    g.beginPath();
-    g.moveTo(0, WORLD.groundY);
-    g.quadraticCurveTo(w * 0.25, WORLD.groundY - 150, w * 0.55, WORLD.groundY);
-    g.quadraticCurveTo(w * 0.8, WORLD.groundY - 110, w, WORLD.groundY);
-    g.closePath();
-    g.fill();
-    g.fillStyle = COLORS.hillNear;
-    g.beginPath();
-    g.moveTo(0, WORLD.groundY);
-    g.quadraticCurveTo(w * 0.3, WORLD.groundY - 70, w * 0.6, WORLD.groundY);
-    g.quadraticCurveTo(w * 0.85, WORLD.groundY - 50, w, WORLD.groundY);
-    g.closePath();
-    g.fill();
-    // Ground with a grassy top and a few dirt specks.
-    g.fillStyle = COLORS.ground;
-    g.fillRect(0, WORLD.groundY, w, h - WORLD.groundY);
-    g.fillStyle = COLORS.groundTop;
-    g.fillRect(0, WORLD.groundY, w, 10);
-    g.fillStyle = 'rgba(0,0,0,0.08)';
-    for (let x = 24; x < w; x += 90) {
-      g.fillRect(x, WORLD.groundY + 22, 34, 5);
-      g.fillRect(x + 40, WORLD.groundY + 48, 22, 5);
+
+    // Two rolling hills behind the yard.
+    b.fillStyle = COLORS.hillFar;
+    b.beginPath();
+    b.moveTo(0, WORLD.groundY);
+    b.quadraticCurveTo(320, 560, 640, WORLD.groundY);
+    b.quadraticCurveTo(960, 600, width, WORLD.groundY);
+    b.lineTo(width, WORLD.groundY);
+    b.closePath();
+    b.fill();
+    b.fillStyle = COLORS.hillNear;
+    b.beginPath();
+    b.moveTo(0, WORLD.groundY);
+    b.quadraticCurveTo(260, 640, 560, WORLD.groundY);
+    b.quadraticCurveTo(900, 660, width, WORLD.groundY);
+    b.lineTo(width, WORLD.groundY);
+    b.closePath();
+    b.fill();
+
+    // Ground: brown earth with a green grass strip on top.
+    b.fillStyle = COLORS.ground;
+    b.fillRect(0, WORLD.groundY, width, height - WORLD.groundY);
+    b.fillStyle = COLORS.groundTop;
+    b.fillRect(0, WORLD.groundY, width, 16);
+    b.fillStyle = 'rgba(0, 0, 0, 0.12)';
+    for (let x = 40; x < width; x += 90) {
+      b.fillRect(x, WORLD.groundY + 40, 26, 5);
+      b.fillRect(x + 44, WORLD.groundY + 58, 20, 5);
     }
-    return c;
   }
 
-  function beam(g, a, b, thick, color, strain, broken) {
-    if (broken) {
-      // A snapped beam is debris, not a beam: two wood chips at the ends.
-      g.save();
-      g.fillStyle = color;
-      g.strokeStyle = COLORS.woodDark;
-      g.lineWidth = 2;
-      for (const p of [a, b]) {
-        g.beginPath();
-        g.arc(p.x, p.y, 6, 0, Math.PI * 2);
-        g.fill();
-        g.stroke();
-      }
-      g.restore();
+  // ---- links: ropes, springs and loose rods ----
+
+  function drawLink(c) {
+    const { a, b } = c;
+    if (c.type === 'rope') {
+      ctx.strokeStyle = COLORS.rope;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.stroke();
       return;
     }
+    if (c.type === 'spring') {
+      drawSpringCoil(a, b);
+      return;
+    }
+    // A bare rod link (car chassis joints, rope lashings): a thin
+    // wooden bar, not a full part.
+    ctx.strokeStyle = COLORS.woodDark;
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+    ctx.stroke();
+  }
+
+  function drawSpringCoil(a, b) {
     const dx = b.x - a.x;
     const dy = b.y - a.y;
     const len = Math.hypot(dx, dy);
-    const w = thick * 2;
-    g.save();
-    g.translate(a.x, a.y);
-    g.rotate(Math.atan2(dy, dx));
-    g.fillStyle = color;
-    g.strokeStyle = COLORS.woodDark;
-    g.lineWidth = 2;
-    g.beginPath();
-    g.roundRect(0, -w / 2, len, w, w / 2);
-    g.fill();
-    g.stroke();
-    // Wood grain.
-    g.strokeStyle = 'rgba(160,106,46,0.7)';
-    g.lineWidth = 1.5;
-    g.beginPath();
-    g.moveTo(6, -w / 4);
-    g.lineTo(len - 6, -w / 4);
-    g.moveTo(6, w / 4);
-    g.lineTo(len - 6, w / 4);
-    g.stroke();
-    // Bolt heads at both ends.
-    g.fillStyle = COLORS.woodDark;
-    g.beginPath();
-    g.arc(7, 0, 2.5, 0, Math.PI * 2);
-    g.arc(len - 7, 0, 2.5, 0, Math.PI * 2);
-    g.fill();
-    g.restore();
-    if (strain > 0.18) {
-      // A stressed beam glows: the warning before it snaps.
-      g.save();
-      g.globalAlpha = Math.min(0.85, strain * 2);
-      g.strokeStyle = '#ff5252';
-      g.lineWidth = 3;
-      g.beginPath();
-      g.moveTo(a.x, a.y);
-      g.lineTo(b.x, b.y);
-      g.stroke();
-      g.restore();
-    }
-  }
-
-  function crate(g, part) {
-    // A crate whose joints snapped is four corner chips, not a giant quad
-    // stretched between scattered points.
-    if (part.cons.some((c) => c.broken)) {
-      g.save();
-      g.fillStyle = part.color;
-      g.strokeStyle = COLORS.crateDark;
-      g.lineWidth = 2;
-      for (const p of part.pts) {
-        g.beginPath();
-        g.arc(p.x, p.y, 7, 0, Math.PI * 2);
-        g.fill();
-        g.stroke();
-      }
-      g.restore();
-      return;
-    }
-    const [a, b, c, d] = part.pts;
-    g.save();
-    g.beginPath();
-    g.moveTo(a.x, a.y);
-    g.lineTo(b.x, b.y);
-    g.lineTo(c.x, c.y);
-    g.lineTo(d.x, d.y);
-    g.closePath();
-    g.fillStyle = part.color;
-    g.fill();
-    g.strokeStyle = COLORS.crateDark;
-    g.lineWidth = 2.5;
-    g.stroke();
-    // Cross-bracing.
-    g.beginPath();
-    g.moveTo(a.x, a.y);
-    g.lineTo(c.x, c.y);
-    g.moveTo(b.x, b.y);
-    g.lineTo(d.x, d.y);
-    g.stroke();
-    g.restore();
-  }
-
-  function orb(g, part) {
-    const p = part.pts[0];
-    const grad = g.createRadialGradient(p.x - p.r * 0.35, p.y - p.r * 0.4, p.r * 0.15, p.x, p.y, p.r);
-    grad.addColorStop(0, '#ffffff');
-    grad.addColorStop(0.25, part.color);
-    grad.addColorStop(1, '#00000033');
-    g.fillStyle = grad;
-    g.beginPath();
-    g.arc(p.x, p.y, p.r, 0, Math.PI * 2);
-    g.fill();
-    g.strokeStyle = 'rgba(0,0,0,0.25)';
-    g.lineWidth = 2;
-    g.stroke();
-  }
-
-  function tyre(g, part) {
-    const p = part.pts[0];
-    g.save();
-    g.fillStyle = part.color;
-    g.beginPath();
-    g.arc(p.x, p.y, p.r, 0, Math.PI * 2);
-    g.fill();
-    g.strokeStyle = '#263238';
-    g.lineWidth = 3;
-    g.stroke();
-    // Spokes rotate with the wheel's spin.
-    g.strokeStyle = COLORS.wheelHub;
-    g.lineWidth = 3;
-    for (let i = 0; i < 4; i += 1) {
-      const a = (part.spin || 0) + (i * Math.PI) / 2;
-      g.beginPath();
-      g.moveTo(p.x, p.y);
-      g.lineTo(p.x + Math.cos(a) * (p.r - 3), p.y + Math.sin(a) * (p.r - 3));
-      g.stroke();
-    }
-    g.fillStyle = COLORS.wheelHub;
-    g.beginPath();
-    g.arc(p.x, p.y, 6, 0, Math.PI * 2);
-    g.fill();
-    g.restore();
-  }
-
-  function cord(g, part) {
-    g.save();
-    g.strokeStyle = part.color;
-    g.lineWidth = 3;
-    g.lineCap = 'round';
-    g.beginPath();
-    g.moveTo(part.pts[0].x, part.pts[0].y);
-    for (let i = 1; i < part.pts.length; i += 1) g.lineTo(part.pts[i].x, part.pts[i].y);
-    g.stroke();
-    g.restore();
-  }
-
-  function coil(g, part) {
-    const a = part.pts[0];
-    const b = part.pts[1];
-    const dx = b.x - a.x;
-    const dy = b.y - a.y;
-    const len = Math.hypot(dx, dy) || 1;
+    if (len < 4) return;
     const nx = -dy / len;
     const ny = dx / len;
-    g.save();
-    g.strokeStyle = part.color;
-    g.lineWidth = 3;
-    g.beginPath();
-    g.moveTo(a.x, a.y);
     const coils = 7;
+    ctx.strokeStyle = COLORS.spring;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
     for (let i = 1; i < coils; i += 1) {
       const t = i / coils;
-      const off = (i % 2 === 0 ? -1 : 1) * 9;
-      g.lineTo(a.x + dx * t + nx * off, a.y + dy * t + ny * off);
+      const off = i % 2 === 0 ? 9 : -9;
+      ctx.lineTo(a.x + dx * t + nx * off, a.y + dy * t + ny * off);
     }
-    g.lineTo(b.x, b.y);
-    g.stroke();
-    g.fillStyle = '#546e7a';
-    g.beginPath();
-    g.arc(a.x, a.y, 5, 0, Math.PI * 2);
-    g.arc(b.x, b.y, 5, 0, Math.PI * 2);
-    g.fill();
-    g.restore();
+    ctx.lineTo(b.x, b.y);
+    ctx.stroke();
   }
 
-  function drawPart(g, part) {
-    if (part.kind === 'rope') cord(g, part);
-    else if (part.kind === 'spring') coil(g, part);
-    else if (part.kind === 'plank') {
-      const c = part.cons[0];
-      beam(g, part.pts[0], part.pts[1], part.thick, part.color, c && !c.broken ? c.strain : 0, !!(c && c.broken));
-      // Axle struts: extra rods (e.g. wheel links on the car) are drawn so
-      // the vehicle reads as one machine, not floating parts.
-      if (part.cons.length > 1) {
-        g.save();
-        g.strokeStyle = '#37474f';
-        g.lineWidth = 3;
-        for (let i = 1; i < part.cons.length; i += 1) {
-          const link = part.cons[i];
-          if (link.broken || link.dead) continue;
-          g.beginPath();
-          g.moveTo(link.a.x, link.a.y);
-          g.lineTo(link.b.x, link.b.y);
-          g.stroke();
-        }
-        g.restore();
-      }
-    } else if (part.kind === 'box') crate(g, part);
-    else if (part.kind === 'ball') orb(g, part);
-    else if (part.kind === 'wheel') tyre(g, part);
-    else if (part.kind === 'pin') {
-      const p = part.pts[0];
-      g.save();
-      g.fillStyle = part.color;
-      g.beginPath();
-      g.arc(p.x, p.y, 7, 0, Math.PI * 2);
-      g.fill();
-      g.strokeStyle = '#fff';
-      g.lineWidth = 2;
-      g.stroke();
-      g.restore();
-    }
-  }
+  // ---- parts ----
 
-  function overlay(g, w, h, lines) {
-    g.save();
-    g.fillStyle = 'rgba(20,40,60,0.45)';
-    g.fillRect(0, 0, w, h);
-    g.textAlign = 'center';
-    g.fillStyle = '#fff';
-    for (const [text, size, y, weight] of lines) {
-      g.font = `${weight} ${size}px system-ui, sans-serif`;
-      g.fillText(text, w / 2, y);
-    }
-    g.restore();
-  }
-
-  function draw(world, view, ghost) {
-    const w = bgW;
-    const h = bgH;
-    if (!bg) bg = paintScenery(w, h);
-    ctx.clearRect(0, 0, w, h);
-    ctx.save();
-    if (world.shake > 0.5) {
-      ctx.translate((Math.random() - 0.5) * world.shake, (Math.random() - 0.5) * world.shake);
-    }
-    ctx.drawImage(bg, 0, 0, w, h);
-    // Soft shadows under every part.
-    ctx.fillStyle = 'rgba(0,0,0,0.10)';
-    for (const part of world.liveParts()) {
-      for (const p of part.pts) {
+  // A beam is drawn link by link: a snapped link leaves a gap, so a
+  // broken plank reads as broken instead of stretching like rubber.
+  function drawPlank(part) {
+    const thick = part.thick ?? 10;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    let drawn = 0;
+    for (const c of part.links) {
+      if (!c.alive || c.type !== 'rod') continue;
+      drawn += 1;
+      drawBeam(c.a, c.b, thick, COLORS.woodDark, COLORS.wood, COLORS.woodLight);
+      // A beam close to snapping glows red along its length.
+      const danger = c.strain / Math.max(0.05, c.breakAt);
+      if (danger >= 0.55) {
+        ctx.strokeStyle = `rgba(239, 83, 80, ${Math.min(0.9, danger - 0.4)})`;
+        ctx.lineWidth = thick;
         ctx.beginPath();
-        ctx.ellipse(p.x, WORLD.groundY + 4, p.r + 6, 4, 0, 0, Math.PI * 2);
-        ctx.fill();
+        ctx.moveTo(c.a.x, c.a.y);
+        ctx.lineTo(c.b.x, c.b.y);
+        ctx.stroke();
       }
     }
-    // Ropes and springs first, then the solid parts.
-    for (const part of world.liveParts()) drawPart(ctx, part);
-    // Particles.
+    if (drawn === 0) drawDebrisDots(part.pts, COLORS.wood);
+  }
+
+  // One wooden beam between two points: dark outline, wood body, a
+  // lighter top edge for a hint of depth.
+  function drawBeam(a, b, thick, dark, body, light) {
+    ctx.strokeStyle = dark;
+    ctx.lineWidth = thick + 3;
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+    ctx.stroke();
+    ctx.strokeStyle = body;
+    ctx.lineWidth = thick;
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+    ctx.stroke();
+    ctx.strokeStyle = light;
+    ctx.lineWidth = Math.max(2, thick / 3);
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y - thick / 4);
+    ctx.lineTo(b.x, b.y - thick / 4);
+    ctx.stroke();
+  }
+
+  // The scattered points of a part whose links are all gone: small
+  // dots, so a shattered beam still leaves visible debris.
+  function drawDebrisDots(pts, color) {
+    ctx.fillStyle = color;
+    for (const p of pts) {
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  function drawBox(part) {
+    const [tl, tr, br, bl] = part.pts;
+    const edges = part.links.filter((c) => c.alive && c.thick > 0);
+    if (edges.length >= 3) {
+      // Whole crate (or one edge short of it): filled face with
+      // crossed planks. The corners are still held by the rest.
+      ctx.fillStyle = part.color ?? COLORS.crate;
+      ctx.strokeStyle = COLORS.crateDark;
+      ctx.lineWidth = 3;
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.moveTo(tl.x, tl.y);
+      ctx.lineTo(tr.x, tr.y);
+      ctx.lineTo(br.x, br.y);
+      ctx.lineTo(bl.x, bl.y);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.strokeStyle = COLORS.crateDark;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(tl.x, tl.y);
+      ctx.lineTo(br.x, br.y);
+      ctx.moveTo(tr.x, tr.y);
+      ctx.lineTo(bl.x, bl.y);
+      ctx.stroke();
+      return;
+    }
+    // Damaged crate: draw whatever beams are left, diagonals as thin
+    // lines, and dots where the corners scattered to.
+    for (const c of part.links) {
+      if (!c.alive) continue;
+      if (c.thick > 0) {
+        drawBeam(c.a, c.b, 7, COLORS.crateDark, part.color ?? COLORS.crate, COLORS.woodLight);
+      } else {
+        ctx.strokeStyle = COLORS.crateDark;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(c.a.x, c.a.y);
+        ctx.lineTo(c.b.x, c.b.y);
+        ctx.stroke();
+      }
+    }
+    if (edges.length === 0) drawDebrisDots(part.pts, part.color ?? COLORS.crate);
+  }
+
+  function drawBall(part) {
+    const p = part.pts[0];
+    const r = part.radius ?? 18;
+    ctx.fillStyle = part.color ?? COLORS.ball[0];
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(38, 50, 56, 0.45)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
+    ctx.beginPath();
+    ctx.arc(p.x - r * 0.32, p.y - r * 0.36, r * 0.28, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawWheel(part) {
+    const p = part.pts[0];
+    const r = part.radius ?? 24;
+    ctx.fillStyle = COLORS.wheel;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#263238';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    // Hub and four spokes.
+    ctx.strokeStyle = COLORS.wheelHub;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    for (let i = 0; i < 4; i += 1) {
+      const a = (i * Math.PI) / 2 + 0.6;
+      ctx.moveTo(p.x, p.y);
+      ctx.lineTo(p.x + Math.cos(a) * (r - 3), p.y + Math.sin(a) * (r - 3));
+    }
+    ctx.stroke();
+    ctx.fillStyle = COLORS.wheelHub;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, r * 0.22, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawRope(part) {
+    ctx.strokeStyle = COLORS.rope;
+    ctx.lineWidth = 3;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(part.pts[0].x, part.pts[0].y);
+    for (let i = 1; i < part.pts.length; i += 1) {
+      ctx.lineTo(part.pts[i].x, part.pts[i].y);
+    }
+    ctx.stroke();
+  }
+
+  function drawPart(part) {
+    if (part.kind === 'plank') drawPlank(part);
+    else if (part.kind === 'box') drawBox(part);
+    else if (part.kind === 'ball') drawBall(part);
+    else if (part.kind === 'wheel') drawWheel(part);
+    else if (part.kind === 'rope') drawRope(part);
+    else if (part.kind === 'spring') {
+      if (part.pts.length >= 2) drawSpringCoil(part.pts[0], part.pts[1]);
+    }
+  }
+
+  // ---- overlays: pins, debris, texts, ghost, view screens ----
+
+  function drawPins(world) {
+    for (const p of world.physics.points) {
+      if (p.dead || !p.pinned) continue;
+      ctx.fillStyle = COLORS.pin;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+  }
+
+  function drawParticles(world) {
     for (const pt of world.particles) {
-      ctx.save();
-      ctx.globalAlpha = Math.max(0, pt.life);
+      const alpha = Math.max(0, 1 - pt.age / pt.life);
+      ctx.globalAlpha = alpha;
       ctx.fillStyle = pt.color;
       ctx.beginPath();
-      ctx.arc(pt.x, pt.y, pt.r, 0, Math.PI * 2);
+      ctx.arc(pt.x, pt.y, pt.size, 0, Math.PI * 2);
       ctx.fill();
-      ctx.restore();
     }
-    // Floating texts.
-    ctx.save();
-    ctx.textAlign = 'center';
-    ctx.font = 'bold 20px system-ui, sans-serif';
+    ctx.globalAlpha = 1;
+  }
+
+  function drawFloats(world) {
     for (const f of world.floats) {
-      ctx.globalAlpha = Math.max(0, f.life);
-      ctx.fillStyle = f.color;
-      ctx.strokeStyle = 'rgba(0,0,0,0.5)';
-      ctx.lineWidth = 4;
-      ctx.strokeText(f.text, f.x, f.y);
-      ctx.fillText(f.text, f.x, f.y);
-    }
-    ctx.restore();
-    // Drag ghost preview (a plank / rope / spring being placed).
-    if (ghost && ghost.active) {
-      ctx.save();
-      ctx.setLineDash([8, 6]);
-      ctx.strokeStyle = 'rgba(38,50,56,0.8)';
-      ctx.lineWidth = 3;
-      ctx.beginPath();
-      ctx.moveTo(ghost.x1, ghost.y1);
-      ctx.lineTo(ghost.x2, ghost.y2);
-      ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.fillStyle = 'rgba(38,50,56,0.8)';
-      ctx.beginPath();
-      ctx.arc(ghost.x1, ghost.y1, 5, 0, Math.PI * 2);
-      ctx.arc(ghost.x2, ghost.y2, 5, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
-    }
-    if (view === 'title') {
-      ctx.save();
-      ctx.fillStyle = 'rgba(20,40,60,0.45)';
-      ctx.fillRect(0, 0, w, h);
+      if (f.big) {
+        ctx.font = `700 30px ${FONT}`;
+        ctx.textAlign = 'center';
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.62)';
+        ctx.fillText(f.text, f.x, f.y - f.age * 6);
+        continue;
+      }
+      const alpha = Math.max(0, 1 - f.age / f.life);
+      ctx.globalAlpha = alpha;
+      ctx.font = `800 26px ${FONT}`;
       ctx.textAlign = 'center';
-      ctx.fillStyle = '#fff';
-      ctx.font = '900 84px system-ui, sans-serif';
-      ctx.strokeStyle = 'rgba(0,0,0,0.35)';
-      ctx.lineWidth = 8;
-      ctx.strokeText('TUMBLEYARD', w / 2, 250);
-      ctx.fillText('TUMBLEYARD', w / 2, 250);
-      ctx.font = '600 26px system-ui, sans-serif';
-      ctx.fillText('Build it. Break it. Watch it tumble.', w / 2, 300);
-      ctx.font = '500 20px system-ui, sans-serif';
-      ctx.fillStyle = '#ffe082';
-      ctx.fillText('Click a tool on the left, drag on the yard — or press a preset below', w / 2, 350);
-      ctx.fillStyle = '#fff';
-      ctx.fillText('Click anywhere to start playing', w / 2, 410);
-      ctx.restore();
+      ctx.lineWidth = 5;
+      ctx.strokeStyle = 'rgba(38, 50, 56, 0.65)';
+      ctx.strokeText(f.text, f.x, f.y - f.age * 34);
+      ctx.fillStyle = f.color;
+      ctx.fillText(f.text, f.x, f.y - f.age * 34);
+      ctx.globalAlpha = 1;
     }
-    if (view === 'paused') {
-      overlay(ctx, w, h, [
-        ['PAUSED', 56, h / 2, 900],
-        ['Press Space to resume', 22, h / 2 + 40, 500],
-      ]);
-    }
+  }
+
+  function drawGhost(ghost) {
+    if (!ghost || !ghost.active) return;
+    ctx.save();
+    ctx.setLineDash([10, 8]);
+    ctx.strokeStyle = '#263238';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(ghost.x1, ghost.y1);
+    ctx.lineTo(ghost.x2, ghost.y2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = '#263238';
+    ctx.beginPath();
+    ctx.arc(ghost.x2, ghost.y2, 6, 0, Math.PI * 2);
+    ctx.fill();
     ctx.restore();
   }
 
-  return { draw, resize };
+  function drawTitleScreen() {
+    ctx.textAlign = 'center';
+    ctx.fillStyle = 'rgba(38, 50, 56, 0.9)';
+    ctx.font = `800 64px ${FONT}`;
+    ctx.fillText('TUMBLEYARD', width / 2, 300);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+    ctx.font = `700 28px ${FONT}`;
+    ctx.fillText('Build it tall... then BOMB it!', width / 2, 356);
+    ctx.font = `600 20px ${FONT}`;
+    ctx.fillText('Click anywhere to start', width / 2, 398);
+  }
+
+  function drawPausedScreen() {
+    ctx.fillStyle = 'rgba(38, 50, 56, 0.35)';
+    ctx.fillRect(0, 0, width, height);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#fff';
+    ctx.font = `800 52px ${FONT}`;
+    ctx.fillText('PAUSED', width / 2, height / 2);
+  }
+
+  // ---- the frame ----
+
+  function draw(world, view, ghost) {
+    if (!backdrop) paintBackdrop();
+    ctx.save();
+    ctx.clearRect(0, 0, width, height);
+    ctx.drawImage(backdrop, 0, 0);
+    if (world.shake > 0.3) {
+      const mag = Math.min(10, world.shake);
+      ctx.translate((Math.random() - 0.5) * mag, (Math.random() - 0.5) * mag);
+    }
+    // Loose links first so parts paint over them.
+    for (const c of world.physics.constraints) {
+      if (!c.alive || c.owner) continue;
+      drawLink(c);
+    }
+    for (const part of world.liveParts()) drawPart(part);
+    drawPins(world);
+    drawParticles(world);
+    drawFloats(world);
+    drawGhost(ghost);
+    if (view === 'title') drawTitleScreen();
+    if (view === 'paused') drawPausedScreen();
+    ctx.restore();
+  }
+
+  return { resize, draw };
 }

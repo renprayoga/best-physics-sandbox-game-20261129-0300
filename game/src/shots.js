@@ -1,104 +1,94 @@
-// Screenshot scenes behind ?shot=cover|collapse|vehicle|build.
-// Each one plays the real rules forward from a fresh world for a fixed
-// number of steps, so the frame is what a short game really looks like —
-// and the same seed always gives the same frame. After painting twice
-// the game sets window.__shotReady for the screenshot tool.
+// TUMBLEYARD shot staging — the four deterministic scenes behind
+// screenshots/ (see shots.json for the query behind each file).
+//
+// stageShot builds a scene from the world's presets, runs the
+// simulation forward a fixed number of steps so the moment is caught
+// mid-action, and returns the view the renderer should paint. Every
+// number below is fixed and the world's random stream is seeded, so
+// the same query always stages the same picture. buildGhost returns
+// the dashed drag preview the build shot shows over the bridge.
+
 import { WORLD } from './config.js';
 
 const STEP = WORLD.step;
 
-function advance(world, seconds) {
-  const n = Math.round(seconds / STEP);
-  for (let i = 0; i < n; i += 1) world.step(STEP);
+// Run the world forward `seconds` of game time, in fixed steps.
+function settle(world, seconds) {
+  const count = Math.round(seconds / STEP);
+  for (let i = 0; i < count; i += 1) world.step(STEP);
 }
 
-// A ball dropped with an initial velocity (set through its old position,
-// which is how Verlet stores velocity).
-function tossBall(world, x, y, r, vx = 0, vy = 0) {
-  const ball = world.addBall(x, y, r);
-  if (ball) {
-    const p = ball.pts[0];
-    p.ox = p.x - vx * STEP;
-    p.oy = p.y - vy * STEP;
-  }
-  return ball;
+// A big faint caption floating over the scene, drawn by the renderer
+// in its caption style (see render.js drawFloats).
+function caption(world, text, x, y) {
+  world.addFloat(x, y, text, '#ffffff', 3600, true);
 }
 
-/**
- * Stage the named scene in `world` and return the view to draw ('play' or
- * 'title'). Any unknown name stages the cover.
- */
-export function stageShot(name, world) {
-  world.reset();
-  const gy = WORLD.groundY;
-  const cx = WORLD.width / 2;
-
-  if (name === 'collapse') {
-    // A tall tower of crates and planks, a bomb already going off at its base.
-    for (let row = 0; row < 6; row += 1) {
-      const y = gy - 28 - row * 56;
-      const count = 6 - row;
-      const span = (count - 1) / 2;
-      for (let i = 0; i < count; i += 1) {
-        const x = cx + (i - span) * 58;
-        world.addBox(x, y, 54, 54);
-      }
-    }
-    world.addPlank(cx - 160, gy - 340, cx + 160, gy - 340, 8);
-    world.addBall(cx - 200, gy - 150, 22);
-    world.addBall(cx + 210, gy - 110, 16);
-    advance(world, 0.4);
-    world.explode(cx, gy - 60);
-    advance(world, 1.15);
-    return 'play';
-  }
-
-  if (name === 'vehicle') {
-    // The car preset, driven down its ramp and caught mid-flight.
-    world.runPreset('car');
-    advance(world, 0.3);
-    // Drive: push the wheels forward like the A/D keys do (same accel as
-    // main.js). 75 drive steps put the car at the end of the run; 0.22 s
-    // more catches it just as it leaves the edge, level and mid-flight.
-    for (let i = 0; i < 75; i += 1) {
-      for (const part of world.liveParts()) {
-        if (part.kind !== 'wheel') continue;
-        const p = part.pts[0];
-        p.ox -= WORLD.driveAccel * STEP * STEP;
-      }
-      world.step(STEP);
-    }
-    advance(world, 0.22);
-    tossBall(world, 760, 300, 18, -60, 120);
-    tossBall(world, 900, 220, 14, 40, 200);
-    advance(world, 0.1);
-    return 'play';
-  }
-
-  if (name === 'build') {
-    // A bridge half-built: pillars, two beams, ropes hanging, balls waiting,
-    // and a ghost plank mid-placement so the build gesture reads in the frame.
-    world.runPreset('bridge');
-    world.addPlank(200, gy - 260, 420, gy - 200, 8);
-    world.addBall(150, gy - 320, 18);
-    advance(world, 1.2);
-    return 'play';
-  }
-
-  // cover: a little of everything, mid-motion.
+function stageCover(world) {
   world.runPreset('tower');
   world.runPreset('domino');
-  tossBall(world, cx + 260, 180, 20, -80, 60);
-  tossBall(world, cx - 300, 120, 16, 90, 40);
-  tossBall(world, cx + 40, 90, 14, -40, 90);
-  advance(world, 1.6);
-  world.explode(cx - 170, gy - 40);
-  advance(world, 0.55);
+  world.runPreset('car');
+  world.addBall(420, 300, 20);
+  world.addBall(880, 260, 17);
+  world.addBall(1020, 340, 22);
+  world.addBox(150, 688, 64, 64);
+  world.addPlank(880, 620, 1040, 500, 8);
+  settle(world, 1.0);
+  world.explode(628, 600);
+  settle(world, 1.6);
+  caption(world, 'Build it tall... then BOMB it!', 640, 300);
+  caption(world, 'Tip: triangles beat tall columns!', 640, 380);
   return 'play';
 }
 
-// The ghost preview drawn while the build scene is staged (a plank being
-// placed across the bridge gap).
+function stageCollapse(world) {
+  world.runPreset('tower');
+  settle(world, 0.6);
+  world.explode(628, 620);
+  settle(world, 0.8);
+  return 'play';
+}
+
+function stageVehicle(world) {
+  world.runPreset('car');
+  settle(world, 0.4);
+  // Drive forward for half a second — the same push main.js applies
+  // while A/D is held — then catch the car just as it leaves the ramp.
+  const drive = WORLD.driveAccel * STEP * STEP;
+  for (let i = 0; i < 45; i += 1) {
+    for (const part of world.liveParts()) {
+      if (part.kind !== 'wheel') continue;
+      const p = part.pts[0];
+      p.ox -= drive;
+    }
+    world.step(STEP);
+  }
+  settle(world, 0.2);
+  caption(world, 'Drive with A/D — jump the ramp!', 640, 300);
+  return 'play';
+}
+
+function stageBuild(world) {
+  world.runPreset('bridge');
+  settle(world, 0.4);
+  caption(world, 'A bridge held by ropes!', 640, 360);
+  return 'play';
+}
+
+const STAGES = {
+  cover: stageCover,
+  collapse: stageCollapse,
+  vehicle: stageVehicle,
+  build: stageBuild,
+};
+
+export function stageShot(name, world) {
+  const stage = STAGES[name] ?? stageCover;
+  return stage(world);
+}
+
+// The drag preview for the build shot: a dashed line from the middle
+// of the deck up to the right, as if a rope were being placed.
 export function buildGhost() {
-  return { active: true, x1: 640, y1: WORLD.groundY - 130, x2: 820, y2: WORLD.groundY - 190 };
+  return { active: true, x1: 640, y1: 590, x2: 880, y2: 525 };
 }

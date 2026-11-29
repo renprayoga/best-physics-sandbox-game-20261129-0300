@@ -1,106 +1,105 @@
-// Tiny synthesized sound effects — WebAudio oscillators and filtered
-// noise, no audio files at all. Stays silent until the first pointer
-// gesture (browsers block audio before one), and every call is guarded
-// so a missing AudioContext can never break the game.
+// TUMBLEYARD audio — every sound is synthesized with WebAudio.
+//
+// No audio files ship with the game: clicks, pops, booms and thuds
+// are oscillators and filtered noise shaped by gain envelopes. The
+// context is created lazily on the first unlock (a user gesture), so
+// constructing the audio object never touches the audio hardware and
+// every method is safe to call before any sound can play.
+
+const AC = globalThis.AudioContext ?? globalThis.webkitAudioContext ?? null;
+
 export function createAudio() {
   let ctx = null;
   let master = null;
   let enabled = true;
 
   function ensure() {
-    if (ctx) return true;
+    if (ctx || !AC) return ctx;
     try {
-      const AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) return false;
       ctx = new AC();
       master = ctx.createGain();
-      master.gain.value = 0.14;
+      master.gain.value = 0.5;
       master.connect(ctx.destination);
-      return true;
     } catch {
-      return false;
+      ctx = null;
     }
+    return ctx;
   }
 
-  // One oscillator note, fading out over `dur` seconds.
-  function blip(freq, dur, type = 'sine', vol = 1, slideTo = null) {
-    if (!enabled || !ensure()) return;
-    try {
-      if (ctx.state === 'suspended') void ctx.resume();
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = type;
-      osc.frequency.setValueAtTime(freq, ctx.currentTime);
-      if (slideTo !== null) {
-        osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), ctx.currentTime + dur);
-      }
-      gain.gain.setValueAtTime(vol, ctx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + dur);
-      osc.connect(gain);
-      gain.connect(master);
-      osc.start();
-      osc.stop(ctx.currentTime + dur);
-    } catch {
-      // Audio is decoration; never let it break play.
-    }
+  function unlock() {
+    const c = ensure();
+    if (c && c.state === 'suspended') c.resume().catch(() => {});
   }
 
-  // A burst of filtered noise, fading out over `dur` seconds.
-  function hiss(dur, vol = 1, freq = 800) {
-    if (!enabled || !ensure()) return;
-    try {
-      if (ctx.state === 'suspended') void ctx.resume();
-      const len = Math.floor(ctx.sampleRate * dur);
-      const buf = ctx.createBuffer(1, len, ctx.sampleRate);
-      const data = buf.getChannelData(0);
-      for (let i = 0; i < len; i += 1) {
-        data[i] = (Math.random() * 2 - 1) * (1 - i / len);
-      }
-      const src = ctx.createBufferSource();
-      src.buffer = buf;
-      const filter = ctx.createBiquadFilter();
-      filter.type = 'lowpass';
-      filter.frequency.value = freq;
-      const gain = ctx.createGain();
-      gain.gain.value = vol;
-      src.connect(filter);
-      filter.connect(gain);
-      gain.connect(master);
-      src.start();
-    } catch {
-      // Audio is decoration; never let it break play.
-    }
+  // A short tone: oscillator `shape` sliding from `fromHz` to `toHz`
+  // over `seconds`, fading out, at peak gain `loud`.
+  function tone(fromHz, toHz, seconds, shape, loud) {
+    const c = ensure();
+    if (!c || !enabled || !master) return;
+    const now = c.currentTime;
+    const osc = c.createOscillator();
+    const gain = c.createGain();
+    osc.type = shape;
+    osc.frequency.setValueAtTime(Math.max(20, fromHz), now);
+    osc.frequency.exponentialRampToValueAtTime(Math.max(20, toHz), now + seconds);
+    gain.gain.setValueAtTime(loud, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + seconds);
+    osc.connect(gain);
+    gain.connect(master);
+    osc.start(now);
+    osc.stop(now + seconds + 0.02);
   }
 
-  return {
-    unlock() {
-      ensure();
-    },
-    toggle() {
-      enabled = !enabled;
-      return enabled;
-    },
-    get enabled() {
-      return enabled;
-    },
-    // A dull knock for a hard landing; strength 0..1 sets pitch and volume.
-    thud(strength) {
-      const s = Math.max(0, Math.min(1, strength));
-      blip(90 + s * 40, 0.12, 'triangle', Math.min(1, 0.3 + s * 0.5), 50);
-    },
-    snap() {
-      hiss(0.08, 0.5, 2400);
-      blip(620, 0.06, 'square', 0.25, 180);
-    },
-    boom() {
-      hiss(0.5, 1, 500);
-      blip(70, 0.45, 'sine', 1, 30);
-    },
-    pop() {
-      blip(520, 0.09, 'sine', 0.5, 880);
-    },
-    click() {
-      blip(880, 0.04, 'sine', 0.25);
-    },
-  };
+  // A burst of white noise through a low-pass filter, for explosions
+  // and impacts: `seconds` long, filter sweeping down from `cutoff`.
+  function noiseBurst(seconds, cutoff, loud) {
+    const c = ensure();
+    if (!c || !enabled || !master) return;
+    const now = c.currentTime;
+    const len = Math.max(1, Math.floor(c.sampleRate * seconds));
+    const buffer = c.createBuffer(1, len, c.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < len; i += 1) data[i] = Math.random() * 2 - 1;
+    const src = c.createBufferSource();
+    src.buffer = buffer;
+    const filter = c.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(cutoff, now);
+    filter.frequency.exponentialRampToValueAtTime(120, now + seconds);
+    const gain = c.createGain();
+    gain.gain.setValueAtTime(loud, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + seconds);
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(master);
+    src.start(now);
+  }
+
+  function click() {
+    tone(720, 520, 0.06, 'square', 0.12);
+  }
+
+  function pop() {
+    tone(300, 640, 0.09, 'sine', 0.25);
+  }
+
+  function boom() {
+    tone(130, 38, 0.5, 'sine', 0.5);
+    noiseBurst(0.45, 900, 0.4);
+  }
+
+  // A landing thud: `hard` is the impact speed in px/s; harder hits
+  // are louder, capped so the speaker never clips.
+  function thud(hard) {
+    const loud = Math.min(0.5, Math.max(0.05, hard * 0.012));
+    tone(95, 55, 0.14, 'sine', loud);
+    noiseBurst(0.08, 500, loud * 0.5);
+  }
+
+  function toggle() {
+    enabled = !enabled;
+    return enabled;
+  }
+
+  return { unlock, click, pop, boom, thud, toggle };
 }

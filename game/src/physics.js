@@ -1,49 +1,55 @@
-// TUMBLEYARD physics — a small Verlet engine written for this game.
-// A point remembers where it was, so velocity is implicit; distance
-// constraints tie points into bodies; a rod snaps when it is strained
-// past its limit. Collisions: the floor and walls, circle-vs-circle
-// through a spatial hash grid, and point-vs-capsule against every thick
-// (solid) constraint, so balls rest on planks and crates stack on beams.
+// TUMBLEYARD physics core — a tiny Verlet engine written from scratch.
 //
-// Each step also reports its hardest hit: the biggest positional
-// correction any collision had to make, in pixels. The world reads it
-// as `impact` and the game turns hard landings into a thud sound.
-import { WORLD } from './config.js';
+// A point remembers where it is and where it was a step ago; the gap
+// between the two is its velocity, so nothing stores speed separately.
+// Distance links pull pairs of points back to their rest length, and
+// collisions keep points out of the floor, the walls, each other and
+// the solid beams. Everything the game simulates passes through the
+// engine object returned by createEngine; the world module owns the
+// parts, the score and the presets, and this file owns the numbers.
 
-// A point: position, previous position, collision radius, inverse mass.
-// inv 0 means pinned — it never moves.
-export function createPoint(x, y, radius, invMass) {
-  return { x, y, ox: x, oy: y, r: radius, inv: invMass, dead: false, pinned: invMass === 0 };
-}
+const CELL = 64; // spatial hash cell, in pixels
+const MIN_CIRCLE_RADIUS = 6; // smaller points never circle-collide
 
-// A distance constraint between two points. `rod` is stiff and can snap,
-// `rope` only pulls (never pushes), `spring` is soft and never snaps.
-// `thick` makes the constraint solid: a capsule other points collide with.
-export function createConstraint(a, b, type, opts = {}) {
-  const dx = b.x - a.x;
-  const dy = b.y - a.y;
-  const rest = opts.rest ?? Math.hypot(dx, dy);
+// One simulated mass. ox/oy is the previous position, so velocity is
+// simply (x - ox, y - oy) per step. radius drives circle collisions;
+// pinned points never move and count as infinitely heavy.
+export function createPoint(x, y, ox, oy, radius = 2) {
   return {
-    a, b, type, rest,
-    stiff: opts.stiff ?? (type === 'spring' ? 0.25 : 1),
-    breakAt: opts.breakAt ?? (type === 'rod' ? 0.45 : Infinity),
-    thick: opts.thick ?? 0,
-    broken: false,
+    x,
+    y,
+    ox,
+    oy,
+    radius,
+    pinned: false,
     dead: false,
-    strain: 0,
   };
 }
 
-export function createPhysics() {
+// One distance link between two points. `type` picks the behaviour:
+// rod pulls and pushes, rope only pulls when taut, spring eases toward
+// its rest length instead of snapping there. `thick` above zero makes
+// the link a solid capsule other points can rest on. `breakAt` is the
+// fractional stretch that snaps the link; Infinity never snaps.
+export function createConstraint(a, b, type, opts = {}) {
+  const rest = opts.rest ?? Math.hypot(b.x - a.x, b.y - a.y);
+  return {
+    a,
+    b,
+    type,
+    rest,
+    stiff: opts.stiff ?? 1,
+    breakAt: opts.breakAt ?? Infinity,
+    thick: opts.thick ?? 0,
+    alive: true,
+    strain: 0,
+    owner: opts.owner ?? null,
+  };
+}
+
+export function createEngine() {
   const points = [];
   const constraints = [];
-  const grid = new Map();
-  const CELL = 48;
-  let impact = 0; // hardest collision correction of the current step, px
-
-  function livePoints() {
-    return points.filter((p) => !p.dead);
-  }
 
   function addPoint(p) {
     points.push(p);
@@ -56,215 +62,286 @@ export function createPhysics() {
   }
 
   function removeConstraint(c) {
-    c.dead = true;
+    c.alive = false;
+    const at = constraints.indexOf(c);
+    if (at !== -1) constraints.splice(at, 1);
   }
 
   function removePoint(p) {
     p.dead = true;
+    const at = points.indexOf(p);
+    if (at !== -1) points.splice(at, 1);
+    for (let i = constraints.length - 1; i >= 0; i -= 1) {
+      const c = constraints[i];
+      if (c.a === p || c.b === p) constraints.splice(i, 1);
+    }
   }
 
-  // Move every free point by its implicit velocity plus gravity.
-  function stepPoints(dt, gravity) {
-    const g = gravity * dt * dt;
+  // Move every free point one step: keep most of its velocity, add
+  // gravity, and remember where it came from for the next step.
+  function integrate(dt, gravity, drag) {
+    const pull = gravity * dt * dt;
     for (const p of points) {
-      if (p.dead || p.inv === 0) continue;
-      const vx = (p.x - p.ox) * WORLD.airDrag;
-      const vy = (p.y - p.oy) * WORLD.airDrag;
+      if (p.pinned || p.dead) continue;
+      const vx = (p.x - p.ox) * drag;
+      const vy = (p.y - p.oy) * drag;
       p.ox = p.x;
       p.oy = p.y;
       p.x += vx;
-      p.y += vy + g;
+      p.y += vy + pull;
     }
   }
 
-  // Pull every constraint toward its rest length, several passes so a
-  // stack of bodies settles instead of sagging.
-  function relax() {
-    for (let iter = 0; iter < WORLD.constraintIterations; iter += 1) {
-      for (const c of constraints) {
-        if (c.dead || c.broken) continue;
-        const { a, b } = c;
-        if (a.dead || b.dead) continue;
-        const dx = b.x - a.x;
-        const dy = b.y - a.y;
-        const d = Math.hypot(dx, dy);
-        if (d === 0) continue;
-        if (c.type === 'rope' && d <= c.rest) continue; // ropes only pull
-        const diff = (d - c.rest) / d;
-        const wsum = a.inv + b.inv;
-        if (wsum === 0) continue;
-        const k = c.stiff * (c.type === 'spring' ? 0.5 : 1);
-        const fa = (a.inv / wsum) * diff * k;
-        const fb = (b.inv / wsum) * diff * k;
-        a.x += dx * fa;
-        a.y += dy * fa;
-        b.x -= dx * fb;
-        b.y -= dy * fb;
-      }
-    }
-  }
-
-  // Measure strain after relaxing; rods past their limit snap. Returns
-  // the ones that broke, so the world can spark and float them.
-  function breakStrained() {
-    const broke = [];
+  // Measure how stretched each live link is; snap the ones past their
+  // limit and hand them back so the world can score the break.
+  function snapOverstressed() {
+    const snapped = [];
     for (const c of constraints) {
-      if (c.dead || c.broken || c.type !== 'rod') continue;
+      if (!c.alive) continue;
       const dx = c.b.x - c.a.x;
       const dy = c.b.y - c.a.y;
-      const d = Math.hypot(dx, dy);
-      const strain = c.rest > 0 ? Math.abs(d - c.rest) / c.rest : 0;
-      c.strain = strain;
-      if (strain > c.breakAt) {
-        c.broken = true;
-        broke.push(c);
+      const dist = Math.hypot(dx, dy);
+      const stretch = (dist - c.rest) / c.rest;
+      c.strain = stretch;
+      // Tension only: a link snaps when pulled too far. Compression
+      // is left to the relaxation passes to push back out.
+      if (stretch > c.breakAt) {
+        c.alive = false;
+        snapped.push(c);
       }
     }
-    return broke;
+    for (const c of snapped) {
+      const at = constraints.indexOf(c);
+      if (at !== -1) constraints.splice(at, 1);
+    }
+    return snapped;
   }
 
-  // Keep points inside the yard: floor, walls, ceiling.
-  function hitBounds() {
-    for (const p of points) {
-      if (p.dead || p.inv === 0) continue;
-      if (p.y + p.r > WORLD.groundY) {
-        impact = Math.max(impact, p.y + p.r - WORLD.groundY);
-        p.y = WORLD.groundY - p.r;
-        // Floor friction: drag the old x toward the new x.
-        p.ox += (p.x - p.ox) * (1 - WORLD.groundFriction);
-      }
-      if (p.x - p.r < 0) {
-        p.x = p.r;
-        p.ox += (p.x - p.ox) * (1 - WORLD.wallFriction);
-      } else if (p.x + p.r > WORLD.width) {
-        p.x = WORLD.width - p.r;
-        p.ox += (p.x - p.ox) * (1 - WORLD.wallFriction);
-      }
-      if (p.y - p.r < 0) {
-        p.y = p.r;
-        p.oy = p.y;
-      }
+  // One relaxation pass over every live link. Ropes stay slack until
+  // pulled taut; rods and springs ease toward rest length, split
+  // between the two ends by how heavy each end is (pinned = immovable).
+  function relaxOnce() {
+    for (const c of constraints) {
+      if (!c.alive) continue;
+      const { a, b } = c;
+      if (a.dead || b.dead) continue;
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist === 0) continue;
+      const delta = dist - c.rest;
+      if (c.type === 'rope' && delta <= 0) continue;
+      const wa = a.pinned ? 0 : 1;
+      const wb = b.pinned ? 0 : 1;
+      const total = wa + wb;
+      if (total === 0) continue;
+      const scale = (delta / dist) * c.stiff;
+      a.x += dx * scale * (wa / total);
+      a.y += dy * scale * (wa / total);
+      b.x -= dx * scale * (wb / total);
+      b.y -= dy * scale * (wb / total);
     }
   }
 
-  // Push two overlapping circles apart, split by inverse mass.
-  function separateCircles(p, q) {
-    const minD = p.r + q.r;
-    if (minD <= 0) return;
-    const dx = q.x - p.x;
-    const dy = q.y - p.y;
-    const d2 = dx * dx + dy * dy;
-    if (d2 >= minD * minD || d2 === 0) return;
-    const d = Math.sqrt(d2);
-    const overlap = minD - d;
-    impact = Math.max(impact, overlap);
-    const push = overlap / d;
-    const wsum = p.inv + q.inv;
-    if (wsum === 0) return;
-    p.x -= dx * push * (p.inv / wsum);
-    p.y -= dy * push * (p.inv / wsum);
-    q.x += dx * push * (q.inv / wsum);
-    q.y += dy * push * (q.inv / wsum);
+  // Push a point out of the floor or a wall, kill the velocity that
+  // drove it in, and drag its sideways slide with friction so things
+  // come to rest instead of jittering forever. The config friction
+  // is per frame, so each 1/120 s substep only takes a slice of it —
+  // a rolling ball still rolls a fair way before it stops.
+  function collideBounds(p, groundY, width, friction) {
+    const r = p.radius;
+    const grip = 1 - (1 - friction) * 0.15;
+    if (p.y + r > groundY) {
+      p.y = groundY - r;
+      const vy = p.y - p.oy;
+      if (vy > 0) p.oy = p.y;
+      const vx = p.x - p.ox;
+      p.ox = p.x - vx * grip;
+    }
+    if (p.x - r < 0) {
+      p.x = r;
+      if (p.x - p.ox < 0) p.ox = p.x;
+    } else if (p.x + r > width) {
+      p.x = width - r;
+      if (p.x - p.ox > 0) p.ox = p.x;
+    }
   }
 
-  // Circle-vs-circle through a hash grid: only neighbours in the 3x3
-  // cells around a point can touch it, so a yard full of parts stays
-  // near-linear instead of quadratic.
-  function hitCircles() {
-    grid.clear();
-    const live = livePoints();
-    for (const p of live) {
+  // Circle-vs-circle through a hash grid: each point only checks the
+  // points in its own and neighbouring cells, so a crowded yard stays
+  // near-linear instead of quadratic. Pairs are handled once, using
+  // each point's index in the engine list to tell them apart.
+  function collideCircles(dt) {
+    let hardest = 0;
+    const grid = new Map();
+    for (let i = 0; i < points.length; i += 1) {
+      const p = points[i];
+      if (p.dead || p.radius < MIN_CIRCLE_RADIUS) continue;
       const key = `${Math.floor(p.x / CELL)},${Math.floor(p.y / CELL)}`;
       let cell = grid.get(key);
       if (!cell) {
         cell = [];
         grid.set(key, cell);
       }
-      cell.push(p);
+      cell.push(i);
     }
-    for (const p of live) {
+    for (let i = 0; i < points.length; i += 1) {
+      const p = points[i];
+      if (p.dead || p.radius < MIN_CIRCLE_RADIUS) continue;
       const cx = Math.floor(p.x / CELL);
       const cy = Math.floor(p.y / CELL);
       for (let gx = cx - 1; gx <= cx + 1; gx += 1) {
         for (let gy = cy - 1; gy <= cy + 1; gy += 1) {
           const cell = grid.get(`${gx},${gy}`);
           if (!cell) continue;
-          for (const q of cell) {
-            if (q === p || q.dead) continue;
-            separateCircles(p, q);
+          for (const j of cell) {
+            if (j <= i) continue;
+            const q = points[j];
+            if (q.dead) continue;
+            const dx = q.x - p.x;
+            const dy = q.y - p.y;
+            const reach = p.radius + q.radius;
+            const distSq = dx * dx + dy * dy;
+            if (distSq >= reach * reach) continue;
+            let dist = Math.sqrt(distSq);
+            let nx;
+            let ny;
+            if (dist < 0.0001) {
+              // Exactly on top of each other: split along the line
+              // the pair arrived on, or leave them this step.
+              const rx = p.ox - q.ox;
+              const ry = p.oy - q.oy;
+              const rl = Math.hypot(rx, ry);
+              if (rl < 0.001) continue;
+              nx = rx / rl;
+              ny = ry / rl;
+              dist = 0.0001;
+            } else {
+              nx = dx / dist;
+              ny = dy / dist;
+            }
+            const overlap = reach - dist;
+            const wp = p.pinned ? 0 : 1;
+            const wq = q.pinned ? 0 : 1;
+            const total = wp + wq;
+            if (total === 0) continue;
+            // How fast the pair was closing, in px/s, for the thud.
+            const rvx = (q.x - q.ox) - (p.x - p.ox);
+            const rvy = (q.y - q.oy) - (p.y - p.oy);
+            const closing = -(rvx * nx + rvy * ny) / dt;
+            if (closing > hardest) hardest = closing;
+            p.x -= nx * overlap * (wp / total);
+            p.y -= ny * overlap * (wp / total);
+            q.x += nx * overlap * (wq / total);
+            q.y += ny * overlap * (wq / total);
           }
         }
       }
     }
+    return hardest;
   }
 
-  // Push one point out of one solid beam's capsule, and kill the
-  // velocity into the beam so resting contact stays stable.
-  function pushOutOfBeam(p, c) {
-    const ax = c.a.x;
-    const ay = c.a.y;
-    const abx = c.b.x - ax;
-    const aby = c.b.y - ay;
-    const len2 = abx * abx + aby * aby;
-    if (len2 === 0) return;
-    let t = ((p.x - ax) * abx + (p.y - ay) * aby) / len2;
-    t = t < 0 ? 0 : t > 1 ? 1 : t;
-    const cx = ax + abx * t;
-    const cy = ay + aby * t;
-    let dx = p.x - cx;
-    let dy = p.y - cy;
-    const minD = p.r + c.thick;
-    const d2 = dx * dx + dy * dy;
-    if (d2 >= minD * minD) return;
-    const d = Math.sqrt(d2) || 0.001;
-    dx /= d;
-    dy /= d;
-    const push = minD - d;
-    impact = Math.max(impact, push);
-    p.x += dx * push;
-    p.y += dy * push;
-    // Resting contact must be stable: take the velocity into the beam
-    // out, or the push and the rod solver feed each other and the point
-    // launches (a wheel on a ramp hit 1500+ px/s before this fix).
-    const vn = (p.x - p.ox) * dx + (p.y - p.oy) * dy;
-    if (vn < 0) {
-      p.ox += dx * vn;
-      p.oy += dy * vn;
+  // Point-vs-capsule: a point that sinks into a thick rod is pushed
+  // back out along the surface normal, and the part of its velocity
+  // pointing into the beam is removed — that is what lets a wheel sit
+  // still on a ramp instead of sliding off or launching itself. The
+  // push is shared with the beam's ends, so a ball that hits a crate
+  // shoves the crate instead of just bouncing off it.
+  function collideBeams(dt) {
+    let hardest = 0;
+    for (const c of constraints) {
+      if (!c.alive || c.thick <= 0) continue;
+      const half = c.thick / 2;
+      const ax = c.a.x;
+      const ay = c.a.y;
+      const segX = c.b.x - ax;
+      const segY = c.b.y - ay;
+      const segLenSq = segX * segX + segY * segY;
+      if (segLenSq === 0) continue;
+      for (const p of points) {
+        if (p.dead || p === c.a || p === c.b) continue;
+        let t = ((p.x - ax) * segX + (p.y - ay) * segY) / segLenSq;
+        t = t < 0 ? 0 : t > 1 ? 1 : t;
+        const qx = ax + segX * t;
+        const qy = ay + segY * t;
+        let nx = p.x - qx;
+        let ny = p.y - qy;
+        const reach = p.radius + half;
+        const distSq = nx * nx + ny * ny;
+        if (distSq >= reach * reach) continue;
+        let dist = Math.sqrt(distSq);
+        if (dist < 0.0001) {
+          // Dead on the beam line: push back along the way the point
+          // arrived, so a crate corner landing on an edge is pushed
+          // up, not sideways. Perfectly still: leave it this step.
+          const rx = p.ox - qx;
+          const ry = p.oy - qy;
+          const rl = Math.hypot(rx, ry);
+          if (rl < 0.001) continue;
+          nx = rx / rl;
+          ny = ry / rl;
+          dist = 0.0001;
+        } else {
+          nx /= dist;
+          ny /= dist;
+        }
+        const push = reach - dist;
+        const vx = p.x - p.ox;
+        const vy = p.y - p.oy;
+        const into = vx * nx + vy * ny;
+        if (-into / dt > hardest) hardest = -into / dt;
+        // Split the push: the point, and each beam end by its lever
+        // arm along the segment. Pinned ends take nothing.
+        const wp = p.pinned ? 0 : 1;
+        const wa = c.a.pinned ? 0 : 1 - t;
+        const wb = c.b.pinned ? 0 : t;
+        const total = wp + wa + wb;
+        if (total === 0) continue;
+        p.x += nx * push * (wp / total);
+        p.y += ny * push * (wp / total);
+        c.a.x -= nx * push * (wa / total);
+        c.a.y -= ny * push * (wa / total);
+        c.b.x -= nx * push * (wb / total);
+        c.b.y -= ny * push * (wb / total);
+        if (into < 0 && !p.pinned) {
+          // Strip the into-surface velocity, keep the slide (damped).
+          const tx = vx - into * nx;
+          const ty = vy - into * ny;
+          p.ox = p.x - tx * 0.985;
+          p.oy = p.y - ty * 0.985;
+        }
+        // A real hit hands part of its speed to the beam: that is
+        // what lets a falling domino shove the next one over. Resting
+        // contact (a fraction of a pixel per step) hands over nothing.
+        const removed = -into;
+        const armSum = wa + wb;
+        if (removed > 0.5 && armSum > 0) {
+          const share = 0.8 * removed;
+          c.a.ox += nx * share * (wa / armSum);
+          c.a.oy += ny * share * (wa / armSum);
+          c.b.ox += nx * share * (wb / armSum);
+          c.b.oy += ny * share * (wb / armSum);
+        }
+      }
     }
+    return hardest;
   }
 
-  // Point vs capsule (a thick rod): push the point out of the beam so
-  // crates and balls can rest on planks. Runs once per substep, after
-  // the circles.
-  function hitBeams() {
-    const solids = constraints.filter((c) => !c.dead && !c.broken && c.thick > 0);
-    if (solids.length === 0) return;
+  // One fixed step of the whole simulation. Returns the hardest hit
+  // this step (px/s, for the thud sound) and the links that snapped.
+  function step(dt, gravity, bounds, iterations) {
+    const drag = bounds.airDrag ?? 0.998;
+    integrate(dt, gravity, drag);
+    const snapped = snapOverstressed();
+    for (let i = 0; i < iterations; i += 1) relaxOnce();
     for (const p of points) {
-      if (p.dead || p.inv === 0 || p.r <= 0) continue;
-      for (const c of solids) pushOutOfBeam(p, c);
+      if (p.dead) continue;
+      collideBounds(p, bounds.groundY, bounds.width, bounds.groundFriction);
     }
-  }
-
-  function step(dt, gravity) {
-    impact = 0;
-    stepPoints(dt, gravity);
-    relax();
-    hitCircles();
-    hitBeams();
-    hitBounds();
-    return breakStrained();
-  }
-
-  // Total kinetic energy, scaled to a score-friendly range.
-  function kineticEnergy() {
-    let total = 0;
-    for (const p of points) {
-      if (p.dead || p.inv === 0) continue;
-      const vx = (p.x - p.ox) / WORLD.step;
-      const vy = (p.y - p.oy) / WORLD.step;
-      total += (vx * vx + vy * vy) * (1 / Math.max(p.inv, 0.001)) * 0.0000005;
-    }
-    return total;
+    const circleHit = collideCircles(dt);
+    const beamHit = collideBeams(dt);
+    for (let i = 0; i < 2; i += 1) relaxOnce();
+    return { impact: Math.max(circleHit, beamHit), snapped };
   }
 
   return {
@@ -275,10 +352,5 @@ export function createPhysics() {
     removeConstraint,
     removePoint,
     step,
-    kineticEnergy,
-    livePoints,
-    get impact() {
-      return impact;
-    },
   };
 }
