@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TUMBLEYARD — Physics Sandbox</title>
+<style>
+  html, body {
+    margin: 0;
+    height: 100%;
+    overflow: hidden;
+    background: #7ec8f7;
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  #game {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    touch-action: none;
+  }
+  #status {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .panel {
+    position: fixed;
+    z-index: 5;
+    border: 2px solid #263238;
+    border-radius: 14px;
+    background: rgba(255,255,255,0.92);
+    box-shadow: 0 4px 16px rgba(0,0,0,0.25);
+  }
+  #topbar {
+    top: 12px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 8px 16px;
+    max-width: calc(100% - 24px);
+  }
+  #topbar h1 {
+    margin: 0;
+    font-size: 22px;
+    letter-spacing: 1px;
+    color: #263238;
+    white-space: nowrap;
+  }
+  #topbar h1 span { color: #ef5350; }
+  .stat { text-align: center; line-height: 1.1; white-space: nowrap; }
+  .stat b { display: block; font-size: 18px; color: #263238; }
+  .stat i {
+    font-style: normal;
+    font-size: 11px;
+    color: #607d8b;
+    text-transform: uppercase;
+    letter-spacing: 1px;
+  }
+  #toolbar {
+    top: 84px;
+    left: 12px;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    width: 118px;
+  }
+  #toolbar .group-label {
+    font-size: 11px;
+    font-weight: 700;
+    color: #607d8b;
+    text-transform: uppercase;
+    letter-spacing: 1px;
+    margin: 2px 2px 0;
+  }
+  button {
+    font-family: inherit;
+    cursor: pointer;
+    border: 2px solid #263238;
+    border-radius: 9px;
+    background: #fff;
+    color: #263238;
+    font-weight: 600;
+  }
+  button:hover { background: #fff59d; }
+  button.active { background: #ffca28; }
+  #toolbar button { padding: 7px 8px; font-size: 14px; text-align: left; }
+  #toolbar button .key { float: right; color: #90a4ae; font-size: 11px; }
+  #topbar button { padding: 6px 10px; font-size: 13px; }
+  #btn-challenge { background: #ffe082; }
+  #presets {
+    position: fixed;
+    z-index: 5;
+    bottom: 44px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: flex;
+    gap: 8px;
+  }
+  #presets button { padding: 8px 14px; font-size: 14px; background: #e3f2fd; }
+  #presets button:hover { background: #fff59d; }
+  #hint {
+    position: fixed;
+    z-index: 5;
+    bottom: 12px;
+    left: 50%;
+    transform: translateX(-50%);
+    background: rgba(38,50,56,0.85);
+    color: #fff;
+    padding: 6px 14px;
+    border-radius: 20px;
+    font-size: 13px;
+    white-space: nowrap;
+  }
+  #help {
+    display: none;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    padding: 20px 24px;
+    max-width: 480px;
+    color: #263238;
+  }
+  #help.open { display: block; }
+  #help h2 { margin: 0 0 8px; font-size: 20px; }
+  #help p, #help li { font-size: 14px; line-height: 1.5; }
+  #help ul { margin: 6px 0; padding-left: 20px; }
+  #help-close { margin-top: 10px; padding: 8px 16px; font-size: 14px; }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="Tumbleyard: a physics sandbox. Build structures from planks, crates, balls, wheels, ropes and springs, then knock them down."></canvas>
+<p id="status" role="status" aria-live="polite"></p>
+
+<div id="topbar" class="panel">
+  <h1>TUMBLE<span>YARD</span></h1>
+  <div class="stat"><b id="stat-parts">0</b><i>Parts</i></div>
+  <div class="stat"><b id="stat-chaos">0</b><i>Chaos</i></div>
+  <div class="stat"><b id="stat-broken">0</b><i>Snapped</i></div>
+  <div class="stat"><b id="stat-best">0</b><i>Best chaos</i></div>
+  <div class="stat"><b id="stat-time">–</b><i>Time</i></div>
+  <button id="btn-challenge" type="button">Challenge</button>
+  <button id="btn-pause" type="button">Pause</button>
+  <button id="btn-slow" type="button">Slow-mo</button>
+  <button id="btn-moon" type="button">Moon gravity</button>
+  <button id="btn-clear" type="button">Clear</button>
+  <button id="btn-sound" type="button">Sound: on</button>
+  <button id="btn-help" type="button">Help</button>
+</div>
+
+<div id="toolbar" class="panel">
+  <div class="group-label">Build tools</div>
+  <button type="button" data-tool="grab">Grab <span class="key">1</span></button>
+  <button type="button" data-tool="plank">Plank <span class="key">2</span></button>
+  <button type="button" data-tool="box">Box <span class="key">3</span></button>
+  <button type="button" data-tool="ball">Ball <span class="key">4</span></button>
+  <button type="button" data-tool="wheel">Wheel <span class="key">5</span></button>
+  <button type="button" data-tool="rope">Rope <span class="key">6</span></button>
+  <button type="button" data-tool="spring">Spring <span class="key">7</span></button>
+  <button type="button" data-tool="pin">Pin <span class="key">8</span></button>
+  <button type="button" data-tool="bomb">Bomb <span class="key">9</span></button>
+  <button type="button" data-tool="erase">Erase <span class="key">0</span></button>
+</div>
+
+<div id="presets">
+  <button type="button" data-preset="tower">Tower</button>
+  <button type="button" data-preset="bridge">Bridge</button>
+  <button type="button" data-preset="domino">Domino Run</button>
+  <button type="button" data-preset="car">Car + Ramp</button>
+  <button type="button" data-preset="catapult">Catapult</button>
+</div>
+
+<div id="hint">Grab — Drag parts around</div>
+
+<div id="help" class="panel">
+  <h2>How to play TUMBLEYARD</h2>
+  <p>Build anything from planks, crates, balls, wheels, ropes and springs — then knock it down with a bomb and watch the chaos score climb.</p>
+  <ul>
+    <li><b>Grab (1):</b> drag any part around. <b>Plank / Rope / Spring (2, 6, 7):</b> drag to place.</li>
+    <li><b>Box / Ball / Wheel (3, 4, 5):</b> click to drop. <b>Pin (8):</b> anchor a part in mid-air.</li>
+    <li><b>Bomb (9):</b> click to detonate — nearby joints snap. <b>Erase (0):</b> click a part to remove it.</li>
+    <li><b>Challenge (T):</b> a tower appears and the clock runs 30 seconds — earn as much chaos as you can before it hits zero.</li>
+    <li><b>Space:</b> pause &nbsp; <b>S:</b> slow-mo &nbsp; <b>G:</b> moon gravity &nbsp; <b>C:</b> clear yard</li>
+    <li><b>A / D:</b> drive the wheels of the car. <b>H:</b> this help.</li>
+    <li>Beams glow red before they snap — build triangles, not tall single columns!</li>
+  </ul>
+  <button id="help-close" type="button">Close</button>
+</div>
+
+<script type="module" src="./src/main.js"></script>
+</body>
+</html>
